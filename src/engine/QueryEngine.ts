@@ -6,21 +6,19 @@
  *
  * Key patterns borrowed:
  *  1. One QueryEngine per conversation; state (messages, usage, file cache) persists
- *     across turns via submitMessage() (ref: QueryEngine.ts "One QueryEngine per
- *     conversation. Each submitMessage() call starts a new turn.")
- *  2. canUseTool wrapped to track denials for reporting
- *  3. Async generator: each submitMessage yields streaming events to the caller
- *  4. Abort controller per turn; a new controller is created if the caller doesn't provide one
- *  5. Session is persisted after each turn (ref: flushSessionStorage pattern)
- *  6. Tool execution: parse tool_use blocks → call tool → append tool_result
- *  7. maxTurns guard to prevent runaway loops
+ *     across turns via submitMessage()
+ *  2. Async generator: each submitMessage yields streaming events to the caller
+ *  3. Abort controller per turn
+ *  4. Session persisted after each turn
+ *  5. Tool execution: parse tool_use blocks → call tool → append tool_result
+ *  6. maxTurns guard to prevent runaway loops
+ *  7. Provider-agnostic: supports Anthropic, DeepSeek, OpenAI via LLMProvider interface
  */
 
-import Anthropic from '@anthropic-ai/sdk'
 import chalk from 'chalk'
 import type { Message, TokenUsage, CostRecord } from './types.js'
 import type { Tools } from '../tools/Tool.js'
-import { findToolByName, toolsToAPIFormat } from '../tools/Tool.js'
+import { findToolByName } from '../tools/Tool.js'
 import type { PermissionManager } from '../permissions/PermissionManager.js'
 import type { HookRunner } from '../hooks/HookRunner.js'
 import type { Session } from './types.js'
@@ -28,12 +26,12 @@ import { appendMessage, saveSession } from '../session/SessionStorage.js'
 import { buildSystemContext } from '../context/SystemContext.js'
 import { calculateCostUSD } from '../utils/cost.js'
 import { logDebug, logError } from '../utils/logger.js'
+import type { LLMProvider } from '../providers/types.js'
+import { createProvider } from '../providers/index.js'
 
 const DEFAULT_MAX_TURNS = 50
-const DEFAULT_MODEL = process.env['ASSISTANT_MODEL'] ?? 'claude-opus-4-5'
-const DEFAULT_MAX_TOKENS = parseInt(process.env['ASSISTANT_MAX_TOKENS'] ?? '8192', 10)
 
-// ── Engine config (ref: QueryEngine.ts QueryEngineConfig) ─────────────────────
+// ── Engine config ─────────────────────────────────────────────────────────────
 
 export type QueryEngineConfig = {
   session: Session
@@ -41,15 +39,14 @@ export type QueryEngineConfig = {
   permissionManager: PermissionManager
   hookRunner?: HookRunner | undefined
   maxTurns?: number | undefined
-  /** Override model for this session */
   model?: string | undefined
-  /** Replace the default system prompt entirely */
   customSystemPrompt?: string | undefined
-  /** Append extra text after the default system prompt */
   appendSystemPrompt?: string | undefined
+  /** Override provider (for testing). Defaults to createProvider() from env. */
+  provider?: LLMProvider | undefined
 }
 
-// ── Streaming event types (simplified SDK messages) ───────────────────────────
+// ── Streaming event types ─────────────────────────────────────────────────────
 
 export type EngineEvent =
   | { type: 'text_delta'; text: string }
@@ -62,20 +59,22 @@ export type EngineEvent =
 
 export class QueryEngine {
   private config: QueryEngineConfig
-  private client: Anthropic
+  private provider: LLMProvider
   private abortController: AbortController
   private costRecords: CostRecord[] = []
 
   constructor(config: QueryEngineConfig) {
     this.config = config
-    this.client = new Anthropic({
-      apiKey: process.env['ANTHROPIC_API_KEY'],
-    })
+    this.provider = config.provider ?? createProvider()
     this.abortController = new AbortController()
   }
 
   get session(): Session {
     return this.config.session
+  }
+
+  get providerName(): string {
+    return this.provider.name
   }
 
   get totalCostUSD(): number {
@@ -88,25 +87,21 @@ export class QueryEngine {
 
   abort(): void {
     this.abortController.abort()
-    // Create a fresh controller for the next turn
     this.abortController = new AbortController()
   }
 
   /**
    * Submit a user message and run the agentic loop until the model stops
-   * requesting tool calls.
-   *
-   * Yields EngineEvent objects for the REPL to display in real time.
-   * Ref: QueryEngine.ts submitMessage() async generator pattern.
+   * requesting tool calls. Yields EngineEvent objects for the REPL to display.
    */
   async *submitMessage(
     userInput: string,
     abortController?: AbortController,
   ): AsyncGenerator<EngineEvent> {
     const ctrl = abortController ?? this.abortController
-    const model = this.config.model ?? DEFAULT_MODEL
     const { session, tools, permissionManager, hookRunner } = this.config
     const cwd = session.cwd
+    const model = this.config.model ?? session.model
 
     // Fire SessionStart hook on first message
     if (session.messages.length === 0 && hookRunner) {
@@ -117,27 +112,19 @@ export class QueryEngine {
       })
     }
 
-    // Append user message to session history
-    const userMsg: Message = { role: 'user', content: userInput }
-    appendMessage(session, userMsg)
+    // Append user message
+    appendMessage(session, { role: 'user', content: userInput })
 
-    // Build system prompt (ref: fetchSystemPromptParts in QueryEngine.ts)
+    // Build system prompt
     const { systemPrompt, userContext } = buildSystemContext(cwd, model)
-    const finalSystemPrompt = this.config.customSystemPrompt
-      ? [this.config.customSystemPrompt, this.config.appendSystemPrompt]
-          .filter(Boolean)
-          .join('\n\n')
-      : [systemPrompt, userContext, this.config.appendSystemPrompt]
-          .filter(Boolean)
-          .join('\n\n')
+    const finalSystem = this.config.customSystemPrompt
+      ? [this.config.customSystemPrompt, this.config.appendSystemPrompt].filter(Boolean).join('\n\n')
+      : [systemPrompt, userContext, this.config.appendSystemPrompt].filter(Boolean).join('\n\n')
 
-    const apiTools = toolsToAPIFormat(tools)
     let turnCount = 0
     const maxTurns = this.config.maxTurns ?? DEFAULT_MAX_TURNS
 
-    // ── Agentic loop ────────────────────────────────────────────────────────
-    // Runs until the model produces a stop_reason of "end_turn" (no more tool calls)
-    // or maxTurns is exceeded. Mirrors the main query loop in src/query.ts.
+    // ── Agentic loop ─────────────────────────────────────────────────────────
     while (turnCount < maxTurns) {
       if (ctrl.signal.aborted) {
         yield { type: 'error', message: 'Aborted' }
@@ -145,124 +132,83 @@ export class QueryEngine {
       }
 
       turnCount++
+      logDebug('provider_request', { provider: this.provider.name, model, turn: turnCount })
 
-      // Build API messages from session history
-      // Filter out non-API message types and normalize format
-      const apiMessages = buildAPIMessages(session.messages)
-
-      logDebug('api_request', { model, turn: turnCount, messages: apiMessages.length })
-
-      let response: Anthropic.Message
       const startTime = Date.now()
+      let response
+
       try {
-        response = await this.client.messages.create(
-          {
-            model,
-            max_tokens: DEFAULT_MAX_TOKENS,
-            system: finalSystemPrompt,
-            messages: apiMessages,
-            tools: apiTools as Anthropic.Tool[],
-          },
-          { signal: ctrl.signal },
-        )
+        response = await this.provider.chat(finalSystem, session.messages, tools, ctrl.signal)
       } catch (err: unknown) {
-        const e = err as { status?: number; message?: string; name?: string }
+        const e = err as { name?: string; message?: string }
         if (e.name === 'AbortError') {
           yield { type: 'error', message: 'Request aborted' }
           return
         }
-        const msg = e.message ?? String(err)
-        yield { type: 'error', message: `API error: ${msg}` }
+        yield { type: 'error', message: `API error (${this.provider.name}): ${e.message ?? err}` }
         logError(err)
         return
       }
 
       const durationMs = Date.now() - startTime
 
-      // Track usage (ref: cost-tracker.ts updateUsage)
-      const rawUsage = response.usage as {
-        input_tokens: number
-        output_tokens: number
-        cache_read_input_tokens?: number
-        cache_creation_input_tokens?: number
-      }
+      // Track cost
       const usage: TokenUsage = {
-        inputTokens: rawUsage.input_tokens,
-        outputTokens: rawUsage.output_tokens,
-        cacheReadTokens: rawUsage.cache_read_input_tokens ?? 0,
-        cacheWriteTokens: rawUsage.cache_creation_input_tokens ?? 0,
+        inputTokens: response.inputTokens,
+        outputTokens: response.outputTokens,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
       }
       const costUSD = calculateCostUSD(model, usage)
       this.costRecords.push({ model, usage, costUSD, durationMs })
 
-      // Collect assistant content blocks
-      const assistantContent: Message['content'] = []
-      let hasToolUse = false
-
-      for (const block of response.content) {
-        if (block.type === 'text') {
-          yield { type: 'text_delta', text: block.text }
-          assistantContent.push({ type: 'text', text: block.text })
-        } else if (block.type === 'tool_use') {
-          hasToolUse = true
-          assistantContent.push({
-            type: 'tool_use',
-            id: block.id,
-            name: block.name,
-            input: block.input as Record<string, unknown>,
-          })
-        }
+      // Emit text
+      if (response.text) {
+        yield { type: 'text_delta', text: response.text }
       }
 
       // Persist assistant message
-      const assistantMsg: Message = { role: 'assistant', content: assistantContent }
-      appendMessage(session, assistantMsg)
+      const assistantContent: Message['content'] = []
+      if (response.text) assistantContent.push({ type: 'text', text: response.text })
+      for (const tc of response.toolCalls) {
+        assistantContent.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.input })
+      }
+      appendMessage(session, { role: 'assistant', content: assistantContent })
 
-      // If no tool calls, the model is done for this turn
-      if (!hasToolUse || response.stop_reason === 'end_turn') {
+      // Done if no tool calls
+      if (response.toolCalls.length === 0 || response.stopReason === 'end_turn') {
         yield { type: 'turn_end', usage, costUSD }
         saveSession(session)
         return
       }
 
-      // ── Execute tool calls ──────────────────────────────────────────────
-      // Ref: query.ts tool dispatch loop
-      const toolResults: Array<{
-        type: 'tool_result'
-        tool_use_id: string
-        content: string
-        is_error?: boolean
-      }> = []
+      // ── Execute tool calls ────────────────────────────────────────────────
+      const toolResults: Array<{ toolCallId: string; content: string; isError?: boolean }> = []
 
-      for (const block of assistantContent) {
-        if (block.type !== 'tool_use') continue
+      for (const tc of response.toolCalls) {
+        yield { type: 'tool_start', toolName: tc.name, toolUseId: tc.id }
 
-        const { id: toolUseId, name: toolName, input } = block
-        yield { type: 'tool_start', toolName, toolUseId }
-
-        // Fire PreToolCall hook
         if (hookRunner) {
           await hookRunner.run('PreToolCall', {
             event: 'PreToolCall',
-            tool_name: toolName,
-            tool_input: input,
+            tool_name: tc.name,
+            tool_input: tc.input,
             session_id: session.id,
             cwd,
           })
         }
 
-        const tool = findToolByName(tools, toolName)
+        const tool = findToolByName(tools, tc.name)
         let output: string
         let isError = false
 
         if (!tool) {
-          output = `Error: Unknown tool "${toolName}"`
+          output = `Error: Unknown tool "${tc.name}"`
           isError = true
         } else {
-          // Validate input with Zod schema
-          const parsed = tool.inputSchema.safeParse(input)
+          const parsed = tool.inputSchema.safeParse(tc.input)
           if (!parsed.success) {
-            output = `Error: Invalid input for ${toolName}: ${parsed.error.message}`
+            output = `Error: Invalid input for ${tc.name}: ${parsed.error.message}`
             isError = true
           } else {
             try {
@@ -274,99 +220,37 @@ export class QueryEngine {
               output = result.output
               isError = result.isError ?? false
             } catch (err) {
-              output = `Error executing ${toolName}: ${err}`
+              output = `Error executing ${tc.name}: ${err}`
               isError = true
             }
           }
         }
 
-        // Fire PostToolCall hook
         if (hookRunner) {
           await hookRunner.run(isError ? 'OnError' : 'PostToolCall', {
             event: isError ? 'OnError' : 'PostToolCall',
-            tool_name: toolName,
-            tool_input: input,
+            tool_name: tc.name,
+            tool_input: tc.input,
             tool_output: output,
             session_id: session.id,
             cwd,
           })
         }
 
-        yield { type: 'tool_end', toolName, toolUseId, output, isError }
-
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: toolUseId,
-          content: output,
-          ...(isError && { is_error: true }),
-        })
+        yield { type: 'tool_end', toolName: tc.name, toolUseId: tc.id, output, isError }
+        toolResults.push({ toolCallId: tc.id, content: output, isError })
       }
 
-      // Append tool results as a user message (Anthropic tool_result format)
-      const toolResultMsg: Message = {
-        role: 'user',
-        content: toolResults,
-      }
-      appendMessage(session, toolResultMsg)
+      // Append tool results (provider-specific format)
+      appendMessage(session, this.provider.buildToolResultMessage(toolResults))
 
-      // yield turn_end at the end of each agentic loop iteration
       yield { type: 'turn_end', usage, costUSD }
     }
 
-    // Exceeded max turns
     yield {
       type: 'error',
       message: `Max turns (${maxTurns}) reached. Start a new message to continue.`,
     }
     saveSession(session)
   }
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-/**
- * Convert session messages to Anthropic API format.
- * Filters out internal message types; merges consecutive same-role messages.
- */
-function buildAPIMessages(messages: Message[]): Anthropic.MessageParam[] {
-  const result: Anthropic.MessageParam[] = []
-
-  for (const msg of messages) {
-    // Normalize string content to array of text blocks
-    const content: Anthropic.ContentBlockParam[] =
-      typeof msg.content === 'string'
-        ? [{ type: 'text', text: msg.content }]
-        : msg.content.map(c => {
-            if (c.type === 'text') {
-              return { type: 'text' as const, text: c.text }
-            }
-            if (c.type === 'tool_use') {
-              return {
-                type: 'tool_use' as const,
-                id: c.id,
-                name: c.name,
-                input: c.input,
-              }
-            }
-            if (c.type === 'tool_result') {
-              return {
-                type: 'tool_result' as const,
-                tool_use_id: c.tool_use_id,
-                content: c.content,
-                ...(c.is_error && { is_error: true }),
-              }
-            }
-            return { type: 'text' as const, text: JSON.stringify(c) }
-          })
-
-    // Merge consecutive same-role messages (Anthropic requires alternating roles)
-    const last = result[result.length - 1]
-    if (last && last.role === msg.role && Array.isArray(last.content)) {
-      ;(last.content as Anthropic.ContentBlockParam[]).push(...content)
-    } else {
-      result.push({ role: msg.role, content })
-    }
-  }
-
-  return result
 }

@@ -1,0 +1,56 @@
+/**
+ * Provider abstraction — normalizes Anthropic vs OpenAI-compatible API differences.
+ *
+ * Key differences handled here:
+ *   Anthropic tools:  { name, description, input_schema }
+ *   OpenAI tools:     { type:"function", function:{ name, description, parameters } }
+ *
+ *   Anthropic tool_use response:  content block { type:"tool_use", id, name, input }
+ *   OpenAI tool_use response:     choice.message.tool_calls[{ id, function:{ name, arguments } }]
+ *
+ *   Anthropic tool_result:        { type:"tool_result", tool_use_id, content }
+ *   OpenAI tool_result:           { role:"tool", tool_call_id, content }
+ */
+
+import type { Message } from '../engine/types.js'
+import type { Tools } from '../tools/Tool.js'
+
+// ── Normalized types shared across providers ──────────────────────────────────
+
+export type ToolCall = {
+  id: string
+  name: string
+  input: Record<string, unknown>
+}
+
+export type ToolResultItem = {
+  toolCallId: string
+  content: string
+  isError?: boolean
+}
+
+export type ProviderResponse = {
+  text: string
+  toolCalls: ToolCall[]
+  inputTokens: number
+  outputTokens: number
+  stopReason: 'end_turn' | 'tool_use' | 'max_tokens' | 'stop'
+}
+
+// ── Provider interface ────────────────────────────────────────────────────────
+
+export interface LLMProvider {
+  /** Provider name for display */
+  readonly name: string
+
+  /** Send a request and get a normalized response */
+  chat(
+    systemPrompt: string,
+    messages: Message[],
+    tools: Tools,
+    signal?: AbortSignal,
+  ): Promise<ProviderResponse>
+
+  /** Build the tool-result turn to append after tool calls */
+  buildToolResultMessage(results: ToolResultItem[]): Message
+}

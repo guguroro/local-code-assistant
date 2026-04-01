@@ -66,9 +66,16 @@ if (!nodeVersion || parseInt(nodeVersion, 10) < 18) {
 }
 
 // ── API key guard ─────────────────────────────────────────────────────────────
-if (!process.env['ANTHROPIC_API_KEY']) {
-  console.error(chalk.bold.red('Error: ANTHROPIC_API_KEY environment variable is not set.'))
-  console.error(chalk.gray('  Copy .env.example to .env and fill in your API key.'))
+const hasApiKey =
+  process.env['ANTHROPIC_API_KEY'] ||
+  process.env['DEEPSEEK_API_KEY'] ||
+  process.env['OPENAI_API_KEY'] ||
+  process.env['OPENAI_COMPAT_KEY']
+
+if (!hasApiKey) {
+  console.error(chalk.bold.red('Error: No API key found.'))
+  console.error(chalk.gray('  Set one of: DEEPSEEK_API_KEY, ANTHROPIC_API_KEY, OPENAI_API_KEY'))
+  console.error(chalk.gray('  Copy .env.example to .env and fill in your key.'))
   process.exit(1)
 }
 

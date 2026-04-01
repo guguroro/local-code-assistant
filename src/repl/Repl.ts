@@ -99,8 +99,15 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
   }
   let engine = new QueryEngine(engineConfig)
 
+  // Detect active provider name for banner
+  let providerName = 'unknown'
+  try {
+    const { createProvider } = await import('../providers/index.js')
+    providerName = createProvider().name
+  } catch { /* provider error shown later on first message */ }
+
   // ── Startup banner ────────────────────────────────────────────────────────
-  printBanner(model, cwd, permMode, session.id)
+  printBanner(model, cwd, permMode, session.id, providerName)
 
   // ── readline setup ────────────────────────────────────────────────────────
   const rl = readline.createInterface({
@@ -351,9 +358,11 @@ function printBanner(
   cwd: string,
   mode: PermissionMode,
   sessionId: string,
+  provider = '',
 ): void {
   console.log()
   console.log(`  ${BRAND} ${chalk.gray('v' + VERSION)}`)
+  if (provider) console.log(chalk.gray(`  Provider: ${chalk.cyan(provider)}`))
   console.log(chalk.gray(`  Model: ${chalk.white(model)}`))
   console.log(chalk.gray(`  CWD:   ${chalk.white(cwd)}`))
   console.log(chalk.gray(`  Mode:  ${chalk.white(mode)}`))
