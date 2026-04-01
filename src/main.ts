@@ -19,22 +19,6 @@ import { launchRepl } from './repl/Repl.js'
 import type { PermissionMode } from './engine/types.js'
 import type { HooksConfig } from './hooks/types.js'
 
-// ── Node version guard (ref: setup.ts Node version check) ────────────────────
-const nodeVersion = process.version.match(/^v(\d+)\./)?.[1]
-if (!nodeVersion || parseInt(nodeVersion, 10) < 18) {
-  console.error(
-    chalk.bold.red('Error: local-code-assistant requires Node.js v18 or higher.'),
-  )
-  process.exit(1)
-}
-
-// ── API key guard ─────────────────────────────────────────────────────────────
-if (!process.env['ANTHROPIC_API_KEY']) {
-  console.error(chalk.bold.red('Error: ANTHROPIC_API_KEY environment variable is not set.'))
-  console.error(chalk.gray('  Copy .env.example to .env and fill in your API key.'))
-  process.exit(1)
-}
-
 // ── Simple CLI argument parser ────────────────────────────────────────────────
 // (Avoids commander dependency; can be upgraded to commander for richer CLI)
 
@@ -70,6 +54,22 @@ if (hasFlag('--help') || hasFlag('-h')) {
     code-assistant --resume abc12345    Resume a previous session
   `)
   process.exit(0)
+}
+
+// ── Node version guard (ref: setup.ts Node version check) ────────────────────
+const nodeVersion = process.version.match(/^v(\d+)\./)?.[1]
+if (!nodeVersion || parseInt(nodeVersion, 10) < 18) {
+  console.error(
+    chalk.bold.red('Error: local-code-assistant requires Node.js v18 or higher.'),
+  )
+  process.exit(1)
+}
+
+// ── API key guard ─────────────────────────────────────────────────────────────
+if (!process.env['ANTHROPIC_API_KEY']) {
+  console.error(chalk.bold.red('Error: ANTHROPIC_API_KEY environment variable is not set.'))
+  console.error(chalk.gray('  Copy .env.example to .env and fill in your API key.'))
+  process.exit(1)
 }
 
 // ── Resolve working directory ─────────────────────────────────────────────────

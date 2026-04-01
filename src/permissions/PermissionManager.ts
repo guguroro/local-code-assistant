@@ -137,7 +137,10 @@ export class PermissionManager {
   }
 
   private printDenied(toolName: string, reason: string): void {
-    console.log(chalk.red(`  ✗ ${toolName} denied (${reason})`))
+    // Only print in interactive sessions (not during tests / headless runs)
+    if (process.stdout.isTTY) {
+      process.stdout.write(chalk.red(`  ✗ ${toolName} denied (${reason})\n`))
+    }
   }
 
   private async promptUser(
