@@ -41,17 +41,26 @@ if (hasFlag('--help') || hasFlag('-h')) {
     code-assistant [options] [directory]
 
   ${chalk.bold('Options:')}
-    --model <model>       Model to use (default: claude-opus-4-5)
+    --model <model>       Model to use (default: deepseek-chat)
     --mode <mode>         Permission mode: ask | allow-all | deny-dangerous (default: ask)
     --resume <id>         Resume a previous session by ID prefix
+    --coordinator         Enable coordinator mode (multi-agent task decomposition)
+    --no-memory           Disable automatic memory injection
     --debug               Enable debug logging
     --help, -h            Show this help
 
   ${chalk.bold('Examples:')}
     code-assistant                      Start in current directory
     code-assistant ~/my-project         Start in a specific directory
-    code-assistant --mode allow-all     Start without permission prompts
+    code-assistant --mode allow-all     No permission prompts
+    code-assistant --coordinator        Multi-agent coordinator mode
     code-assistant --resume abc12345    Resume a previous session
+
+  ${chalk.bold('In-session commands:')}
+    /compact              Compress context window when it gets large
+    /memory               Show project memory (MEMORY.md)
+    /remember             Extract and save memories from this session
+    /memory-edit          Open MEMORY.md in \$EDITOR
   `)
   process.exit(0)
 }
@@ -110,4 +119,6 @@ await launchRepl({
   ...(hooksConfig !== undefined && { hooksConfig }),
   debug: hasFlag('--debug'),
   ...(getFlag('--resume') !== undefined && { resumeSessionId: getFlag('--resume') }),
+  coordinator: hasFlag('--coordinator'),
+  noMemory: hasFlag('--no-memory'),
 })

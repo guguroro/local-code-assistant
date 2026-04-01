@@ -376,6 +376,121 @@ await test('cost: formatCostSummary handles empty records', async () => {
   assert.equal(formatCostSummary([]), '', 'empty records should return empty string')
 })
 
+// ── 10. ContextCompactor ─────────────────────────────────────────────────────
+await test('ContextCompactor: estimateTokens counts correctly', async () => {
+  const { estimateTokens } = await import('../src/compact/ContextCompactor.js')
+  const msgs = [
+    { role: 'user' as const, content: 'hello world' },
+    { role: 'assistant' as const, content: 'hi there' },
+  ]
+  const tokens = estimateTokens(msgs)
+  assert(tokens > 0, 'should estimate > 0 tokens')
+  assert(tokens < 100, 'short messages should be < 100 tokens')
+})
+
+await test('ContextCompactor: groupMessagesByRound splits correctly', async () => {
+  const { groupMessagesByRound } = await import('../src/compact/ContextCompactor.js')
+  const msgs = [
+    { role: 'user' as const, content: 'question 1' },
+    { role: 'assistant' as const, content: 'answer 1' },
+    { role: 'user' as const, content: 'question 2' },
+    { role: 'assistant' as const, content: 'answer 2' },
+    { role: 'user' as const, content: 'question 3' },
+  ]
+  const rounds = groupMessagesByRound(msgs)
+  assert.equal(rounds.length, 3, `should have 3 rounds, got ${rounds.length}`)
+  assert.equal(rounds[0]!.length, 2, 'first round has 2 messages')
+})
+
+await test('ContextCompactor: no compaction below threshold', async () => {
+  const { compactIfNeeded } = await import('../src/compact/ContextCompactor.js')
+  const msgs = [
+    { role: 'user' as const, content: 'hi' },
+    { role: 'assistant' as const, content: 'hello' },
+  ]
+  // Use a mock provider that should not be called
+  const mockProvider = {
+    name: 'mock',
+    chat: async () => { throw new Error('should not be called') },
+    buildToolResultMessage: () => ({ role: 'user' as const, content: '' }),
+  }
+  const result = await compactIfNeeded(msgs, mockProvider, 'test-model')
+  assert.equal(result.compacted, false, 'should not compact short messages')
+})
+
+// ── 11. MemoryManager ────────────────────────────────────────────────────────
+await test('MemoryManager: getMemoryPath returns valid path', async () => {
+  const { getMemoryPath } = await import('../src/memory/MemoryManager.js')
+  const path = getMemoryPath(TMP)
+  assert(path.includes('MEMORY.md'), 'path should include MEMORY.md')
+  assert(path.includes('local-code-assistant'), 'path should include base dir')
+})
+
+await test('MemoryManager: save and load round-trip', async () => {
+  const { saveMemory, loadMemory } = await import('../src/memory/MemoryManager.js')
+  const testCwd = join(TMP, 'memtest')
+  mkdirSync(testCwd, { recursive: true })
+
+  const content = '# Memory\n\n## Facts\n- test fact\n'
+  // Override base dir to use TMP to avoid writing to home dir in tests
+  process.env['MEMORY_BASE_DIR'] = TMP
+  saveMemory(testCwd, content)
+  const loaded = loadMemory(testCwd)
+  assert(loaded.exists, 'memory should exist after save')
+  assert(loaded.content?.includes('test fact'), 'content should contain saved fact')
+  delete process.env['MEMORY_BASE_DIR']
+})
+
+await test('MemoryManager: loadMemory returns null for non-existent project', async () => {
+  const { loadMemory } = await import('../src/memory/MemoryManager.js')
+  process.env['MEMORY_BASE_DIR'] = join(TMP, 'nonexistent-mem-base')
+  const result = loadMemory('/totally/nonexistent/path')
+  assert.equal(result.exists, false)
+  assert.equal(result.content, null)
+  delete process.env['MEMORY_BASE_DIR']
+})
+
+// ── 12. AgentTool (schema only — no actual API call) ─────────────────────────
+await test('AgentTool: schema validates prompt correctly', async () => {
+  const { AgentTool } = await import('../src/tools/AgentTool.js')
+  assert.equal(AgentTool.name, 'SpawnAgent')
+  const valid = AgentTool.inputSchema.safeParse({
+    prompt: 'Read src/ and list exports',
+    tools: ['ReadFile', 'Glob'],
+    max_turns: 5,
+  })
+  assert(valid.success, `schema should accept valid input: ${JSON.stringify(valid)}`)
+})
+
+await test('AgentTool: schema rejects missing prompt', async () => {
+  const { AgentTool } = await import('../src/tools/AgentTool.js')
+  const invalid = AgentTool.inputSchema.safeParse({ tools: ['ReadFile'] })
+  assert(!invalid.success, 'should reject input without prompt')
+})
+
+// ── 13. Coordinator ───────────────────────────────────────────────────────────
+await test('Coordinator: getCoordinatorSystemPrompt returns non-empty prompt', async () => {
+  const { getCoordinatorSystemPrompt } = await import('../src/coordinator/Coordinator.js')
+  const prompt = getCoordinatorSystemPrompt()
+  assert(prompt.length > 100, 'coordinator prompt should be substantial')
+  assert(prompt.includes('SpawnAgent'), 'should reference SpawnAgent tool')
+  assert(prompt.includes('parallel'), 'should mention parallel execution')
+})
+
+await test('Coordinator: isCoordinatorMode respects env var', async () => {
+  const { isCoordinatorMode } = await import('../src/coordinator/Coordinator.js')
+  process.env['COORDINATOR_MODE'] = 'true'
+  assert(isCoordinatorMode(), 'should be true when env var set')
+  delete process.env['COORDINATOR_MODE']
+  // Note: module-level, may need re-import in strict isolation
+})
+
+await test('Coordinator: COORDINATOR_TOOLS includes SpawnAgent', async () => {
+  const { COORDINATOR_TOOLS } = await import('../src/coordinator/Coordinator.js')
+  const hasAgent = COORDINATOR_TOOLS.some(t => t.name === 'SpawnAgent')
+  assert(hasAgent, 'coordinator tools should include SpawnAgent')
+})
+
 // ── cleanup ───────────────────────────────────────────────────────────────────
 try { rmSync(TMP, { recursive: true }) } catch {}
 

@@ -16,7 +16,7 @@
  */
 
 import readline from 'readline'
-import { writeFileSync, existsSync, mkdirSync } from 'fs'
+import { writeFileSync, existsSync, mkdirSync, readFileSync } from 'fs'
 import { join } from 'path'
 import { homedir } from 'os'
 import chalk from 'chalk'
@@ -39,10 +39,25 @@ import { WriteFileTool } from '../tools/WriteFileTool.js'
 import { BashTool } from '../tools/BashTool.js'
 import { GlobTool } from '../tools/GlobTool.js'
 import { GrepTool } from '../tools/GrepTool.js'
+import { AgentTool } from '../tools/AgentTool.js'
 import { formatCostSummary } from '../utils/cost.js'
 import { logError, logInfo, enableDebug } from '../utils/logger.js'
 import type { PermissionMode } from '../engine/types.js'
 import type { HooksConfig } from '../hooks/types.js'
+import { compactIfNeeded, estimateTokens } from '../compact/ContextCompactor.js'
+import {
+  loadMemory,
+  extractAndSaveMemory,
+  getMemoryPath,
+  saveMemory,
+} from '../memory/MemoryManager.js'
+import {
+  isCoordinatorMode,
+  getCoordinatorSystemPrompt,
+  getCoordinatorUserContext,
+  printCoordinatorBanner,
+  COORDINATOR_TOOLS,
+} from '../coordinator/Coordinator.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -60,6 +75,10 @@ export type ReplOptions = {
   hooksConfig?: HooksConfig | undefined
   debug?: boolean | undefined
   resumeSessionId?: string | undefined
+  /** Enable coordinator mode (multi-agent task decomposition) */
+  coordinator?: boolean | undefined
+  /** Disable automatic memory injection */
+  noMemory?: boolean | undefined
 }
 
 // ── Main REPL entry point ─────────────────────────────────────────────────────
@@ -70,12 +89,17 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
   const cwd = options.cwd
   const model = options.model ?? process.env['ASSISTANT_MODEL'] ?? 'claude-opus-4-5'
   const permMode = options.permissionMode ?? (process.env['PERMISSION_MODE'] as PermissionMode) ?? 'ask'
+  const coordinatorMode = options.coordinator ?? isCoordinatorMode()
 
   // ── Ensure history dir ────────────────────────────────────────────────────
   mkdirSync(join(homedir(), '.local-code-assistant'), { recursive: true })
 
   // ── Build tools, permissions, hooks ──────────────────────────────────────
-  const tools = [ReadFileTool, WriteFileTool, BashTool, GlobTool, GrepTool]
+  // Coordinator gets full tool set including AgentTool + SpawnAgent
+  // Ref: coordinatorMode.ts COORDINATOR_TOOLS
+  const tools = coordinatorMode
+    ? COORDINATOR_TOOLS
+    : [ReadFileTool, WriteFileTool, BashTool, GlobTool, GrepTool, AgentTool]
   const permContext = createDefaultPermissionContext(cwd, permMode)
   const permManager = new PermissionManager(permContext)
   const hookRunner = options.hooksConfig
@@ -90,12 +114,16 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
   session.cwd = cwd
   session.model = model
 
+  // ── Build engine config ───────────────────────────────────────────────────
   const engineConfig: QueryEngineConfig = {
     session,
     tools,
     permissionManager: permManager,
     hookRunner,
     model,
+    injectMemory: !options.noMemory,
+    // Coordinator uses special system prompt (ref: getCoordinatorSystemPrompt)
+    ...(coordinatorMode && { customSystemPrompt: getCoordinatorSystemPrompt() }),
   }
   let engine = new QueryEngine(engineConfig)
 
@@ -107,7 +135,31 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
   } catch { /* provider error shown later on first message */ }
 
   // ── Startup banner ────────────────────────────────────────────────────────
+  if (coordinatorMode) {
+    printCoordinatorBanner()
+  }
   printBanner(model, cwd, permMode, session.id, providerName)
+
+  // ── Show memory status ────────────────────────────────────────────────────
+  if (!options.noMemory) {
+    const mem = loadMemory(cwd)
+    if (mem.exists) {
+      console.log(chalk.gray(`  Memory: ${mem.path} (${(readFileSync(mem.path).length / 1024).toFixed(1)}KB)`))
+    } else {
+      console.log(chalk.gray(`  Memory: ${mem.path} (not yet created)`))
+    }
+    console.log()
+  }
+
+  // ── Inject coordinator context as first user message ──────────────────────
+  // Ref: coordinatorMode.ts getCoordinatorUserContext
+  if (coordinatorMode && session.messages.length === 0) {
+    const { createProvider } = await import('../providers/index.js')
+    engineConfig.customSystemPrompt = [
+      getCoordinatorSystemPrompt(),
+      getCoordinatorUserContext(cwd),
+    ].join('\n\n')
+  }
 
   // ── readline setup ────────────────────────────────────────────────────────
   const rl = readline.createInterface({
@@ -133,7 +185,7 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
       ctrlCCount++
       if (ctrlCCount >= 2) {
         console.log(chalk.gray('\n  Goodbye!'))
-        saveHistoryAndExit(rl, engine)
+        saveHistoryAndExit(rl, engine, options)
       } else {
         console.log(chalk.gray('\n  Press Ctrl+C again to exit'))
         rl.prompt()
@@ -165,7 +217,7 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
         },
       })
       if (handled === 'exit') {
-        saveHistoryAndExit(rl, engine)
+        saveHistoryAndExit(rl, engine, options)
         return
       }
       rl.prompt()
@@ -326,8 +378,8 @@ async function handleSlashCommand(
 
     case '/tools':
       console.log(chalk.bold('\n  Available tools:'))
-      ;[ReadFileTool, WriteFileTool, BashTool, GlobTool, GrepTool].forEach(t => {
-        console.log(chalk.gray(`  • ${chalk.cyan(t.name.padEnd(12))} ${t.searchHint ?? ''}`) )
+      ;[ReadFileTool, WriteFileTool, BashTool, GlobTool, GrepTool, AgentTool].forEach(t => {
+        console.log(chalk.gray(`  • ${chalk.cyan(t.name.padEnd(14))} ${t.searchHint ?? ''}`) )
       })
       console.log()
       break
@@ -337,7 +389,97 @@ async function handleSlashCommand(
       console.log(chalk.gray(`  Title:      ${engine.session.title}`))
       console.log(chalk.gray(`  Messages:   ${engine.session.messages.length}`))
       console.log(chalk.gray(`  Model:      ${engine.session.model}`))
+      console.log(chalk.gray(`  Tokens ~:   ${estimateTokens(engine.session.messages).toLocaleString()}`))
       break
+
+    // ── /compact — manually trigger context compression ─────────────────────
+    // Ref: autoCompact.ts compactConversation
+    case '/compact': {
+      const tokensBefore = estimateTokens(engine.session.messages)
+      console.log(chalk.gray(`  Context: ~${tokensBefore.toLocaleString()} tokens — compressing...`))
+      const { createProvider } = await import('../providers/index.js')
+      const result = await compactIfNeeded(
+        engine.session.messages,
+        createProvider(),
+        ctx.model,
+      )
+      if (result.compacted) {
+        engine.session.messages = result.messages
+        console.log(chalk.green(
+          `  ✓ Compacted ${result.summarizedRounds} rounds: `
+          + `${result.tokensBefore.toLocaleString()} → ${result.tokensAfter.toLocaleString()} tokens`,
+        ))
+      } else {
+        console.log(chalk.gray(`  Context is below threshold — no compaction needed.`))
+      }
+      break
+    }
+
+    // ── /memory — show current MEMORY.md content ─────────────────────────────
+    // Ref: memdir.ts loadMemoryPrompt
+    case '/memory': {
+      const memPath = getMemoryPath(ctx.cwd)
+      const mem = loadMemory(ctx.cwd)
+      if (!mem.exists) {
+        console.log(chalk.gray(`  No memory file yet. Path: ${memPath}`))
+        console.log(chalk.gray(`  Use /remember to extract and save memories from this session.`))
+      } else {
+        console.log(chalk.bold(`\n  Memory file: ${memPath}\n`))
+        console.log(chalk.gray(mem.content ?? ''))
+      }
+      break
+    }
+
+    // ── /remember — extract and save memories from current session ─────────
+    // Ref: extractMemories.ts background agent pattern
+    case '/remember': {
+      const msgs = engine.session.messages
+      if (msgs.length < 4) {
+        console.log(chalk.gray('  Not enough conversation to extract memories from.'))
+        break
+      }
+      console.log(chalk.gray('  Extracting memories from this session...'))
+      const { createProvider } = await import('../providers/index.js')
+      const saved = await extractAndSaveMemory(ctx.cwd, msgs, createProvider())
+      if (saved) {
+        console.log(chalk.green(`  ✓ Memories saved to ${getMemoryPath(ctx.cwd)}`))
+      } else {
+        console.log(chalk.red('  ✗ Failed to extract memories.'))
+      }
+      break
+    }
+
+    // ── /memory-clear — delete the memory file ───────────────────────────────
+    case '/memory-clear': {
+      const memPath = getMemoryPath(ctx.cwd)
+      const { unlinkSync, existsSync: fileExists } = await import('fs')
+      if (!fileExists(memPath)) {
+        console.log(chalk.gray('  No memory file to delete.'))
+      } else {
+        unlinkSync(memPath)
+        console.log(chalk.green(`  ✓ Memory file deleted: ${memPath}`))
+      }
+      break
+    }
+
+    // ── /memory-edit — open MEMORY.md in editor ───────────────────────────────
+    case '/memory-edit': {
+      const memPath = getMemoryPath(ctx.cwd)
+      const { existsSync: fileExists } = await import('fs')
+      if (!fileExists(memPath)) {
+        // Create empty file first
+        saveMemory(ctx.cwd, `# Project Memory\n_Created: ${new Date().toISOString().split('T')[0]}_\n`)
+        console.log(chalk.gray(`  Created: ${memPath}`))
+      }
+      const editor = process.env['EDITOR'] ?? 'notepad'
+      const { execSync } = await import('child_process')
+      try {
+        execSync(`${editor} "${memPath}"`, { stdio: 'inherit' })
+      } catch {
+        console.log(chalk.gray(`  Open manually: ${memPath}`))
+      }
+      break
+    }
 
     case '/exit':
     case '/quit':
@@ -379,13 +521,18 @@ function printHelp(): void {
     ['/new', 'Start a new session'],
     ['/sessions', 'List recent sessions'],
     ['/resume <id>', 'Resume a session by ID prefix'],
-    ['/session', 'Show current session info'],
+    ['/session', 'Show current session info (with token estimate)'],
     ['/cost', 'Show API cost so far'],
     ['/tools', 'List available tools'],
+    ['/compact', 'Manually compress context window'],
+    ['/memory', 'Show project MEMORY.md content'],
+    ['/remember', 'Extract and save memories from this session'],
+    ['/memory-clear', 'Delete project memory file'],
+    ['/memory-edit', 'Open MEMORY.md in $EDITOR'],
     ['/exit', 'Quit the assistant'],
   ]
   cmds.forEach(([cmd, desc]) => {
-    console.log(chalk.cyan(`  ${cmd.padEnd(20)}`) + chalk.gray(desc))
+    console.log(chalk.cyan(`  ${cmd.padEnd(22)}`) + chalk.gray(desc))
   })
   console.log()
 }
@@ -401,7 +548,11 @@ function loadHistory(rl: readline.Interface): void {
   }
 }
 
-function saveHistoryAndExit(rl: readline.Interface, engine: QueryEngine): void {
+function saveHistoryAndExit(
+  rl: readline.Interface,
+  engine: QueryEngine,
+  replOptions?: ReplOptions,
+): void {
   // Save readline history
   try {
     const history = (rl as unknown as { history: string[] }).history ?? []
@@ -418,6 +569,22 @@ function saveHistoryAndExit(rl: readline.Interface, engine: QueryEngine): void {
       cwd: engine.session.cwd,
     })
     .catch(() => {})
+
+  // Auto-extract memories on exit if session has enough content
+  // Ref: extractMemories.ts background agent pattern — we do it sync on exit
+  if (!replOptions?.noMemory && engine.session.messages.length >= 6) {
+    const { createProvider } = require('../providers/index.js') as typeof import('../providers/index.js')
+    extractAndSaveMemory(engine.session.cwd, engine.session.messages, createProvider())
+      .then(saved => {
+        if (saved) console.log(chalk.gray(`\n  Memory saved to ${getMemoryPath(engine.session.cwd)}`))
+      })
+      .catch(() => {})
+      .finally(() => {
+        rl.close()
+        process.exit(0)
+      })
+    return
+  }
 
   rl.close()
   process.exit(0)

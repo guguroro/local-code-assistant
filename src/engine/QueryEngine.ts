@@ -13,6 +13,12 @@
  *  5. Tool execution: parse tool_use blocks → call tool → append tool_result
  *  6. maxTurns guard to prevent runaway loops
  *  7. Provider-agnostic: supports Anthropic, DeepSeek, OpenAI via LLMProvider interface
+ *  8. [NEW] Auto-compaction: compactIfNeeded() before each API call
+ *     (ref: autoCompact.ts autoCompactIfNeeded)
+ *  9. [NEW] Memory injection: buildMemorySystemSection() added to system prompt
+ *     (ref: memdir.ts loadMemoryPrompt)
+ * 10. [NEW] Parallel tool execution: SpawnAgent calls in one turn run concurrently
+ *     (ref: AgentTool.tsx shouldRunAsync + coordinator parallel dispatch)
  */
 
 import chalk from 'chalk'
@@ -28,6 +34,8 @@ import { calculateCostUSD } from '../utils/cost.js'
 import { logDebug, logError } from '../utils/logger.js'
 import type { LLMProvider } from '../providers/types.js'
 import { createProvider } from '../providers/index.js'
+import { compactIfNeeded, estimateTokens } from '../compact/ContextCompactor.js'
+import { buildMemorySystemSection } from '../memory/MemoryManager.js'
 
 const DEFAULT_MAX_TURNS = 50
 
@@ -44,6 +52,17 @@ export type QueryEngineConfig = {
   appendSystemPrompt?: string | undefined
   /** Override provider (for testing). Defaults to createProvider() from env. */
   provider?: LLMProvider | undefined
+  /**
+   * If true, SpawnAgent tool calls within one turn run in parallel (Promise.all).
+   * Ref: AgentTool.tsx parallel coordinator dispatch.
+   * Default true when SpawnAgent is in the tool list.
+   */
+  parallelAgents?: boolean | undefined
+  /**
+   * If true, inject memory section from MEMORY.md into system prompt.
+   * Ref: memdir.ts buildMemoryPrompt injection.
+   */
+  injectMemory?: boolean | undefined
 }
 
 // ── Streaming event types ─────────────────────────────────────────────────────
@@ -85,6 +104,11 @@ export class QueryEngine {
     return this.costRecords
   }
 
+  /** Estimated token count of current session messages */
+  get estimatedTokens(): number {
+    return estimateTokens(this.config.session.messages)
+  }
+
   abort(): void {
     this.abortController.abort()
     this.abortController = new AbortController()
@@ -93,6 +117,14 @@ export class QueryEngine {
   /**
    * Submit a user message and run the agentic loop until the model stops
    * requesting tool calls. Yields EngineEvent objects for the REPL to display.
+   *
+   * New in this version:
+   *  - Auto-compact: compactIfNeeded() fires before each provider.chat() call
+   *    (ref: autoCompact.ts autoCompactIfNeeded pattern)
+   *  - Memory injection: MEMORY.md section injected into system prompt
+   *    (ref: memdir.ts loadMemoryPrompt)
+   *  - Parallel agent dispatch: SpawnAgent calls in one turn run concurrently
+   *    (ref: AgentTool.tsx coordinator parallel dispatch)
    */
   async *submitMessage(
     userInput: string,
@@ -115,11 +147,19 @@ export class QueryEngine {
     // Append user message
     appendMessage(session, { role: 'user', content: userInput })
 
-    // Build system prompt
+    // ── Build system prompt (with optional memory injection) ─────────────────
+    // Ref: memdir.ts loadMemoryPrompt → injected by context.ts
     const { systemPrompt, userContext } = buildSystemContext(cwd, model)
+    const memorySection = (this.config.injectMemory !== false)
+      ? buildMemorySystemSection(cwd)
+      : null
     const finalSystem = this.config.customSystemPrompt
-      ? [this.config.customSystemPrompt, this.config.appendSystemPrompt].filter(Boolean).join('\n\n')
-      : [systemPrompt, userContext, this.config.appendSystemPrompt].filter(Boolean).join('\n\n')
+      ? [this.config.customSystemPrompt, memorySection, this.config.appendSystemPrompt].filter(Boolean).join('\n\n')
+      : [systemPrompt, userContext, memorySection, this.config.appendSystemPrompt].filter(Boolean).join('\n\n')
+
+    // Detect if we have SpawnAgent in our tool list (enables parallel dispatch)
+    const hasAgentTool = tools.some(t => t.name === 'SpawnAgent' || t.aliases?.includes('SpawnAgent'))
+    const runParallel = (this.config.parallelAgents ?? hasAgentTool)
 
     let turnCount = 0
     const maxTurns = this.config.maxTurns ?? DEFAULT_MAX_TURNS
@@ -129,6 +169,15 @@ export class QueryEngine {
       if (ctrl.signal.aborted) {
         yield { type: 'error', message: 'Aborted' }
         return
+      }
+
+      // ── Auto-compact before API call (ref: autoCompact.ts) ───────────────
+      // Only compact on turns after the first (first turn just added 1 message)
+      if (turnCount > 0) {
+        const compactResult = await compactIfNeeded(session.messages, this.provider, model)
+        if (compactResult.compacted) {
+          session.messages = compactResult.messages
+        }
       }
 
       turnCount++
@@ -183,62 +232,102 @@ export class QueryEngine {
       }
 
       // ── Execute tool calls ────────────────────────────────────────────────
+      // If runParallel and all calls are SpawnAgent: execute concurrently
+      // (ref: AgentTool.tsx coordinator parallel dispatch via Promise.all)
       const toolResults: Array<{ toolCallId: string; content: string; isError?: boolean }> = []
 
-      for (const tc of response.toolCalls) {
-        yield { type: 'tool_start', toolName: tc.name, toolUseId: tc.id }
+      const isAllAgentCalls = response.toolCalls.every(tc =>
+        tc.name === 'SpawnAgent' || tc.name === 'Agent' || tc.name === 'spawn_agent',
+      )
 
-        if (hookRunner) {
-          await hookRunner.run('PreToolCall', {
-            event: 'PreToolCall',
-            tool_name: tc.name,
-            tool_input: tc.input,
-            session_id: session.id,
-            cwd,
-          })
+      if (runParallel && isAllAgentCalls && response.toolCalls.length > 1) {
+        // ── Parallel SpawnAgent dispatch ─────────────────────────────────────
+        // Emit tool_start events for all agents
+        for (const tc of response.toolCalls) {
+          yield { type: 'tool_start', toolName: tc.name, toolUseId: tc.id }
         }
 
-        const tool = findToolByName(tools, tc.name)
-        let output: string
-        let isError = false
+        // Run all agents concurrently
+        const parallelResults = await Promise.all(
+          response.toolCalls.map(async tc => {
+            const tool = findToolByName(tools, tc.name)
+            if (!tool) return { toolCallId: tc.id, content: `Error: Unknown tool "${tc.name}"`, isError: true }
 
-        if (!tool) {
-          output = `Error: Unknown tool "${tc.name}"`
-          isError = true
-        } else {
-          const parsed = tool.inputSchema.safeParse(tc.input)
-          if (!parsed.success) {
-            output = `Error: Invalid input for ${tc.name}: ${parsed.error.message}`
+            const parsed = tool.inputSchema.safeParse(tc.input)
+            if (!parsed.success) return { toolCallId: tc.id, content: `Error: Invalid input: ${parsed.error.message}`, isError: true }
+
+            try {
+              const result = await tool.call(parsed.data, { cwd, permissionManager, signal: ctrl.signal })
+              return { toolCallId: tc.id, content: result.output, isError: result.isError ?? false }
+            } catch (err) {
+              return { toolCallId: tc.id, content: `Error: ${err}`, isError: true }
+            }
+          }),
+        )
+
+        for (let i = 0; i < parallelResults.length; i++) {
+          const r = parallelResults[i]!
+          const tc = response.toolCalls[i]!
+          yield { type: 'tool_end', toolName: tc.name, toolUseId: tc.id, output: r.content, isError: r.isError ?? false }
+          toolResults.push(r)
+        }
+      } else {
+        // ── Serial tool execution (default path) ──────────────────────────────
+        for (const tc of response.toolCalls) {
+          yield { type: 'tool_start', toolName: tc.name, toolUseId: tc.id }
+
+          if (hookRunner) {
+            await hookRunner.run('PreToolCall', {
+              event: 'PreToolCall',
+              tool_name: tc.name,
+              tool_input: tc.input,
+              session_id: session.id,
+              cwd,
+            })
+          }
+
+          const tool = findToolByName(tools, tc.name)
+          let output: string
+          let isError = false
+
+          if (!tool) {
+            output = `Error: Unknown tool "${tc.name}"`
             isError = true
           } else {
-            try {
-              const result = await tool.call(parsed.data, {
-                cwd,
-                permissionManager,
-                signal: ctrl.signal,
-              })
-              output = result.output
-              isError = result.isError ?? false
-            } catch (err) {
-              output = `Error executing ${tc.name}: ${err}`
+            const parsed = tool.inputSchema.safeParse(tc.input)
+            if (!parsed.success) {
+              output = `Error: Invalid input for ${tc.name}: ${parsed.error.message}`
               isError = true
+            } else {
+              try {
+                const result = await tool.call(parsed.data, {
+                  cwd,
+                  permissionManager,
+                  signal: ctrl.signal,
+                })
+                output = result.output
+                isError = result.isError ?? false
+              } catch (err) {
+                output = `Error executing ${tc.name}: ${err}`
+                isError = true
+              }
             }
           }
-        }
 
-        if (hookRunner) {
-          await hookRunner.run(isError ? 'OnError' : 'PostToolCall', {
-            event: isError ? 'OnError' : 'PostToolCall',
-            tool_name: tc.name,
-            tool_input: tc.input,
-            tool_output: output,
-            session_id: session.id,
-            cwd,
-          })
-        }
+          if (hookRunner) {
+            await hookRunner.run(isError ? 'OnError' : 'PostToolCall', {
+              event: isError ? 'OnError' : 'PostToolCall',
+              tool_name: tc.name,
+              tool_input: tc.input,
+              tool_output: output,
+              session_id: session.id,
+              cwd,
+            })
+          }
 
-        yield { type: 'tool_end', toolName: tc.name, toolUseId: tc.id, output, isError }
-        toolResults.push({ toolCallId: tc.id, content: output, isError })
+          yield { type: 'tool_end', toolName: tc.name, toolUseId: tc.id, output, isError }
+          toolResults.push({ toolCallId: tc.id, content: output, isError })
+        }
       }
 
       // Append tool results (provider-specific format)
