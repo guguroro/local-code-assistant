@@ -1,0 +1,32 @@
+{
+  "name": "local-code-assistant",
+  "version": "1.0.0",
+  "description": "A local AI-powered code assistant CLI agent, inspired by Claude Code architecture",
+  "type": "module",
+  "main": "dist/main.js",
+  "bin": {
+    "code-assistant": "./dist/main.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/main.ts",
+    "start": "node dist/main.js",
+    "clean": "rimraf dist"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.52.0",
+    "chalk": "^5.3.0",
+    "dotenv": "^16.4.5",
+    "glob": "^11.0.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "rimraf": "^6.0.1",
+    "tsx": "^4.19.0",
+    "typescript": "^5.5.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
