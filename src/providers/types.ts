@@ -34,6 +34,10 @@ export type ProviderResponse = {
   toolCalls: ToolCall[]
   inputTokens: number
   outputTokens: number
+  /** Tokens served from prompt cache (Anthropic only) — priced at ~10% of input */
+  cacheReadTokens?: number
+  /** Tokens written to prompt cache (Anthropic only) — priced at ~125% of input */
+  cacheWriteTokens?: number
   stopReason: 'end_turn' | 'tool_use' | 'max_tokens' | 'stop'
 }
 

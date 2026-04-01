@@ -40,6 +40,9 @@ import { BashTool } from '../tools/BashTool.js'
 import { GlobTool } from '../tools/GlobTool.js'
 import { GrepTool } from '../tools/GrepTool.js'
 import { AgentTool } from '../tools/AgentTool.js'
+import { StrReplaceTool, setFileHistoryBackupHook } from '../tools/StrReplaceTool.js'
+import { GitTool } from '../tools/GitTool.js'
+import { WebFetchTool } from '../tools/WebFetchTool.js'
 import { formatCostSummary } from '../utils/cost.js'
 import { logError, logInfo, enableDebug } from '../utils/logger.js'
 import type { PermissionMode } from '../engine/types.js'
@@ -58,6 +61,12 @@ import {
   printCoordinatorBanner,
   COORDINATOR_TOOLS,
 } from '../coordinator/Coordinator.js'
+import {
+  initFileHistory,
+  trackFileEdit,
+  makeSnapshot,
+} from '../history/FileHistory.js'
+import { loadAutoApproveConfig, initAutoApprove } from '../permissions/AutoApprove.js'
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -99,9 +108,15 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
   // Ref: coordinatorMode.ts COORDINATOR_TOOLS
   const tools = coordinatorMode
     ? COORDINATOR_TOOLS
-    : [ReadFileTool, WriteFileTool, BashTool, GlobTool, GrepTool, AgentTool]
+    : [ReadFileTool, WriteFileTool, StrReplaceTool, BashTool, GlobTool, GrepTool, GitTool, WebFetchTool, AgentTool]
   const permContext = createDefaultPermissionContext(cwd, permMode)
-  const permManager = new PermissionManager(permContext)
+
+  // Load AutoApprove rules from .assistant-rules.json
+  // Ref: permissions.ts config-file rule loading
+  const rulesConfig = loadAutoApproveConfig(cwd)
+  const autoApprove = rulesConfig ? initAutoApprove(rulesConfig) : null
+  const permManager = new PermissionManager(permContext, autoApprove ?? undefined)
+
   const hookRunner = options.hooksConfig
     ? new HookRunner(options.hooksConfig)
     : undefined
@@ -110,6 +125,12 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
   let session = options.resumeSessionId
     ? (loadSession(options.resumeSessionId) ?? createSession(cwd, model))
     : createSession(cwd, model)
+
+  // ── Initialize FileHistory for this session ───────────────────────────────
+  // Ref: fileHistory.ts initFileHistory — session-scoped backup directory
+  initFileHistory(session.id)
+  // Wire StrReplaceTool's backup hook to our FileHistory instance
+  setFileHistoryBackupHook(trackFileEdit)
 
   session.cwd = cwd
   session.model = model
@@ -237,6 +258,10 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
     }
 
     inFlight = false
+
+    // Seal a snapshot after each turn (ref: fileHistoryMakeSnapshot pattern)
+    await makeSnapshot(input.slice(0, 60))
+
     console.log()
 
     // Print cost after each exchange
@@ -462,6 +487,53 @@ async function handleSlashCommand(
       break
     }
 
+    // ── /undo — restore files to state before last turn ──────────────────────
+    // Ref: fileHistoryRewind in Claude Code — restores tracked file snapshots
+    case '/undo': {
+      const { getFileHistory } = await import('../history/FileHistory.js')
+      const fh = getFileHistory()
+      if (!fh) {
+        console.log(chalk.gray('  File history not initialized.'))
+        break
+      }
+      const result = await fh.undo()
+      if (result.errors.length > 0 && result.restored.length === 0) {
+        console.log(chalk.red(`  ✗ Undo failed: ${result.errors.join(', ')}`))
+      } else {
+        if (result.restored.length === 0) {
+          console.log(chalk.gray('  Nothing to undo.'))
+        } else {
+          console.log(chalk.green(`  ✓ Restored ${result.restored.length} file(s):`))
+          result.restored.forEach(f => console.log(chalk.gray(`    • ${f}`)))
+        }
+        if (result.errors.length > 0) {
+          console.log(chalk.yellow(`  ⚠  ${result.errors.length} error(s): ${result.errors.join(', ')}`))
+        }
+      }
+      break
+    }
+
+    // ── /history — show file change history ──────────────────────────────────
+    // Ref: fileHistory.ts snapshot listing
+    case '/history': {
+      const { getFileHistory } = await import('../history/FileHistory.js')
+      const fh = getFileHistory()
+      if (!fh) { console.log(chalk.gray('  No file history.')); break }
+      const snapshots = fh.listSnapshots()
+      if (snapshots.length === 0) {
+        console.log(chalk.gray('  No file changes recorded yet.'))
+      } else {
+        console.log(chalk.bold('\n  File change history:'))
+        snapshots.reverse().forEach((s, i) => {
+          console.log(chalk.gray(`  ${i + 1}. ${chalk.white(s.label)} — ${s.age}`))
+          s.files.slice(0, 3).forEach(f => console.log(chalk.gray(`     • ${f}`)))
+          if (s.files.length > 3) console.log(chalk.gray(`     … +${s.files.length - 3} more`))
+        })
+        console.log()
+      }
+      break
+    }
+
     // ── /memory-edit — open MEMORY.md in editor ───────────────────────────────
     case '/memory-edit': {
       const memPath = getMemoryPath(ctx.cwd)
@@ -525,6 +597,8 @@ function printHelp(): void {
     ['/cost', 'Show API cost so far'],
     ['/tools', 'List available tools'],
     ['/compact', 'Manually compress context window'],
+    ['/undo', 'Restore files to state before last turn'],
+    ['/history', 'Show file change history'],
     ['/memory', 'Show project MEMORY.md content'],
     ['/remember', 'Extract and save memories from this session'],
     ['/memory-clear', 'Delete project memory file'],

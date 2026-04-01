@@ -32,9 +32,12 @@ import chalk from 'chalk'
 import { AgentTool } from '../tools/AgentTool.js'
 import { ReadFileTool } from '../tools/ReadFileTool.js'
 import { WriteFileTool } from '../tools/WriteFileTool.js'
+import { StrReplaceTool } from '../tools/StrReplaceTool.js'
 import { BashTool } from '../tools/BashTool.js'
 import { GlobTool } from '../tools/GlobTool.js'
 import { GrepTool } from '../tools/GrepTool.js'
+import { GitTool } from '../tools/GitTool.js'
+import { WebFetchTool } from '../tools/WebFetchTool.js'
 import type { Tools } from '../tools/Tool.js'
 
 // ── Mode detection (ref: coordinatorMode.ts isCoordinatorMode) ───────────────
@@ -58,9 +61,12 @@ export const COORDINATOR_TOOLS: Tools = [
   AgentTool,
   ReadFileTool,
   WriteFileTool,
+  StrReplaceTool,
   BashTool,
   GlobTool,
   GrepTool,
+  GitTool,
+  WebFetchTool,
 ]
 
 // ── System prompt (ref: coordinatorMode.ts getCoordinatorSystemPrompt) ────────

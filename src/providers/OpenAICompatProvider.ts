@@ -14,6 +14,7 @@ import type { Message, MessageContent } from '../engine/types.js'
 import type { Tools } from '../tools/Tool.js'
 import { toolsToAPIFormat } from '../tools/Tool.js'
 import type { LLMProvider, ProviderResponse, ToolCall, ToolResultItem } from './types.js'
+import { withRetry } from '../utils/retry.js'
 
 export type OpenAICompatConfig = {
   apiKey: string
@@ -59,7 +60,11 @@ export class OpenAICompatProvider implements LLMProvider {
       createParams.tool_choice = 'auto'
     }
 
-    const response = await this.client.chat.completions.create(createParams, { signal })
+    const retryOpts = { label: this.name, ...(signal !== undefined && { signal }) }
+    const response = await withRetry(
+      () => this.client.chat.completions.create(createParams, { signal }),
+      retryOpts,
+    )
 
     const choice = response.choices[0]
     if (!choice) throw new Error('No choices in OpenAI response')

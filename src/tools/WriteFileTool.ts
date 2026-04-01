@@ -5,6 +5,7 @@
  *   - isDestructive = true when file already exists (overwrite)
  *   - Permission check before every write
  *   - Creates parent directories automatically
+ *   - [NEW] FileHistory backup before overwrite (ref: fileHistoryTrackEdit)
  */
 
 import { writeFileSync, existsSync, mkdirSync } from 'fs'
@@ -12,6 +13,7 @@ import { resolve, dirname } from 'path'
 import { z } from 'zod'
 import type { Tool, ToolCallOptions } from './Tool.js'
 import type { ToolResult } from '../engine/types.js'
+import { trackFileEdit } from '../history/FileHistory.js'
 
 const InputSchema = z.object({
   path: z.string().describe('Absolute or relative path to write to'),
@@ -41,15 +43,18 @@ export const WriteFileTool: Tool<typeof InputSchema> = {
     const fileExists = existsSync(absPath)
     const lineCount = input.content.split('\n').length
 
-    const allowed = await options.permissionManager.checkPermission(
-      'WriteFile',
-      fileExists ? `Overwrite ${absPath}` : `Create ${absPath}`,
-      fileExists,
-      `${lineCount} lines`,
-    )
+    const denied = await options.permissionManager.checkPermission({
+      toolName: 'WriteFile',
+      description: fileExists ? `Overwrite ${absPath}` : `Create ${absPath}`,
+      isDestructive: fileExists,
+      isReadOnly: false,
+    })
 
-    if (!allowed) {
-      return { output: `Permission denied: write to ${absPath}`, isError: true }
+    if (denied) return { output: denied, isError: true }
+
+    // Backup before overwrite (ref: fileHistoryTrackEdit)
+    if (fileExists) {
+      await trackFileEdit(absPath)
     }
 
     try {

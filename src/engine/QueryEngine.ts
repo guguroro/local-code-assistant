@@ -201,12 +201,12 @@ export class QueryEngine {
 
       const durationMs = Date.now() - startTime
 
-      // Track cost
+      // Track cost (cache tokens populated by AnthropicProvider when PROMPT_CACHE=true)
       const usage: TokenUsage = {
         inputTokens: response.inputTokens,
         outputTokens: response.outputTokens,
-        cacheReadTokens: 0,
-        cacheWriteTokens: 0,
+        cacheReadTokens: response.cacheReadTokens ?? 0,
+        cacheWriteTokens: response.cacheWriteTokens ?? 0,
       }
       const costUSD = calculateCostUSD(model, usage)
       this.costRecords.push({ model, usage, costUSD, durationMs })

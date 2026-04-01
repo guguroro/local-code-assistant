@@ -46,24 +46,24 @@ await test('PermissionManager: allow-all mode never prompts', async () => {
   const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
   const ctx = createDefaultPermissionContext(TMP, 'allow-all')
   const pm = new PermissionManager(ctx)
-  const result = await pm.checkPermission('WriteFile', 'test write', true, 'test.ts')
-  assert.equal(result, true, 'allow-all should always return true')
+  const result = await pm.checkPermission({ toolName: 'WriteFile', description: 'test write', isDestructive: true, isReadOnly: false })
+  assert.equal(result, null, 'allow-all should return null (allowed)')
 })
 
 await test('PermissionManager: deny-dangerous blocks destructive ops', async () => {
   const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
   const ctx = createDefaultPermissionContext(TMP, 'deny-dangerous')
   const pm = new PermissionManager(ctx)
-  const result = await pm.checkPermission('WriteFile', 'dangerous write', true)
-  assert.equal(result, false, 'deny-dangerous should block destructive ops')
+  const result = await pm.checkPermission({ toolName: 'WriteFile', description: 'dangerous write', isDestructive: true, isReadOnly: false })
+  assert.notEqual(result, null, 'deny-dangerous should return denial message')
 })
 
 await test('PermissionManager: deny-dangerous allows read ops', async () => {
   const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
   const ctx = createDefaultPermissionContext(TMP, 'deny-dangerous')
   const pm = new PermissionManager(ctx)
-  const result = await pm.checkPermission('ReadFile', 'read file', false)
-  assert.equal(result, true, 'deny-dangerous should allow non-destructive ops')
+  const result = await pm.checkPermission({ toolName: 'ReadFile', description: 'read file', isDestructive: false, isReadOnly: true })
+  assert.equal(result, null, 'deny-dangerous should allow non-destructive ops')
 })
 
 // ── 3. tools ──────────────────────────────────────────────────────────────────
@@ -489,6 +489,211 @@ await test('Coordinator: COORDINATOR_TOOLS includes SpawnAgent', async () => {
   const { COORDINATOR_TOOLS } = await import('../src/coordinator/Coordinator.js')
   const hasAgent = COORDINATOR_TOOLS.some(t => t.name === 'SpawnAgent')
   assert(hasAgent, 'coordinator tools should include SpawnAgent')
+})
+
+// ── 14. StrReplaceTool ────────────────────────────────────────────────────────
+await test('StrReplaceTool: replaces a unique string', async () => {
+  const { StrReplaceTool } = await import('../src/tools/StrReplaceTool.js')
+  const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
+  const pm = new PermissionManager(createDefaultPermissionContext(TMP, 'allow-all'))
+
+  const testFile = join(TMP, 'str-replace-test.ts')
+  writeFileSync(testFile, 'const x = 1\nconst y = 2\nconst z = 3\n')
+
+  const result = await StrReplaceTool.call(
+    { file_path: testFile, old_string: 'const y = 2', new_string: 'const y = 99' },
+    { cwd: TMP, permissionManager: pm, signal: new AbortController().signal },
+  )
+  assert(!result.isError, `should succeed: ${result.output}`)
+  const { readFileSync: rf } = await import('fs')
+  assert(rf(testFile, 'utf-8').includes('const y = 99'), 'replacement should be applied')
+})
+
+await test('StrReplaceTool: errors on not-found string', async () => {
+  const { StrReplaceTool } = await import('../src/tools/StrReplaceTool.js')
+  const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
+  const pm = new PermissionManager(createDefaultPermissionContext(TMP, 'allow-all'))
+
+  const testFile = join(TMP, 'str-replace-notfound.ts')
+  writeFileSync(testFile, 'hello world\n')
+
+  const result = await StrReplaceTool.call(
+    { file_path: testFile, old_string: 'does not exist in file', new_string: 'replacement' },
+    { cwd: TMP, permissionManager: pm, signal: new AbortController().signal },
+  )
+  assert(result.isError, 'should return error when old_string not found')
+  assert(result.output.includes('not found'), `error should mention not found: ${result.output}`)
+})
+
+await test('StrReplaceTool: errors on ambiguous match (no replace_all)', async () => {
+  const { StrReplaceTool } = await import('../src/tools/StrReplaceTool.js')
+  const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
+  const pm = new PermissionManager(createDefaultPermissionContext(TMP, 'allow-all'))
+
+  const testFile = join(TMP, 'str-replace-ambiguous.ts')
+  writeFileSync(testFile, 'foo\nfoo\nfoo\n')
+
+  const result = await StrReplaceTool.call(
+    { file_path: testFile, old_string: 'foo', new_string: 'bar' },
+    { cwd: TMP, permissionManager: pm, signal: new AbortController().signal },
+  )
+  assert(result.isError, 'should error on multiple matches without replace_all')
+  assert(result.output.includes('3 times'), `should mention count: ${result.output}`)
+})
+
+// ── 15. FileHistory ───────────────────────────────────────────────────────────
+await test('FileHistory: trackEdit + undo restores file', async () => {
+  const { FileHistory } = await import('../src/history/FileHistory.js')
+  const testFile = join(TMP, 'history-test.txt')
+  writeFileSync(testFile, 'original content\n')
+
+  const fh = new FileHistory('smoke-test-session')
+  await fh.trackEdit(testFile)
+
+  // Simulate edit
+  writeFileSync(testFile, 'modified content\n')
+
+  // Seal snapshot
+  fh.makeSnapshot('test turn')
+
+  // Undo
+  const result = await fh.undo()
+  assert(result.errors.length === 0, `undo should have no errors: ${result.errors.join(',')}`)
+  assert(result.restored.length === 1, 'undo should restore 1 file')
+
+  const { readFileSync: rf } = await import('fs')
+  assert.equal(rf(testFile, 'utf-8'), 'original content\n', 'file should be restored')
+})
+
+await test('FileHistory: null backup for new file (undo deletes it)', async () => {
+  const { FileHistory } = await import('../src/history/FileHistory.js')
+  const newFile = join(TMP, 'history-new-file.txt')
+
+  const fh = new FileHistory('smoke-test-session-2')
+  await fh.trackEdit(newFile) // file doesn't exist yet
+
+  // Create the file after tracking
+  writeFileSync(newFile, 'new content\n')
+  fh.makeSnapshot('created file')
+
+  const result = await fh.undo()
+  assert(result.errors.length === 0, `should not error: ${result.errors}`)
+
+  const { existsSync: es } = await import('fs')
+  assert(!es(newFile), 'undo should delete the newly created file')
+})
+
+// ── 16. retry ─────────────────────────────────────────────────────────────────
+await test('retry: isRetryableError identifies 429', async () => {
+  const { isRetryableError } = await import('../src/utils/retry.js')
+  assert(isRetryableError({ status: 429 }), '429 should be retryable')
+  assert(isRetryableError({ status: 503 }), '503 should be retryable')
+  assert(!isRetryableError({ status: 404 }), '404 should not be retryable')
+  assert(!isRetryableError({ status: 400 }), '400 should not be retryable')
+})
+
+await test('retry: getRetryDelay grows with attempt', async () => {
+  const { getRetryDelay } = await import('../src/utils/retry.js')
+  const d1 = getRetryDelay(1, {})
+  const d3 = getRetryDelay(3, {})
+  assert(d3 > d1, `delay should grow: attempt 1=${d1}ms attempt 3=${d3}ms`)
+})
+
+await test('retry: honours Retry-After header', async () => {
+  const { getRetryDelay } = await import('../src/utils/retry.js')
+  const d = getRetryDelay(1, { headers: { 'retry-after': '5' } })
+  assert(d >= 4900 && d <= 5000, `should be ~5000ms: got ${d}ms`)
+})
+
+await test('retry: withRetry succeeds on second attempt', async () => {
+  const { withRetry } = await import('../src/utils/retry.js')
+  let calls = 0
+  const result = await withRetry(async () => {
+    calls++
+    if (calls === 1) throw { status: 429, message: 'rate limit' }
+    return 'ok'
+  }, { maxRetries: 2 })
+  assert.equal(result, 'ok')
+  assert.equal(calls, 2)
+})
+
+// ── 17. AutoApprove ──────────────────────────────────────────────────────────
+await test('AutoApprove: allow rule matches', async () => {
+  const { AutoApprove } = await import('../src/permissions/AutoApprove.js')
+  const aa = new AutoApprove({ allow: [{ pattern: 'git diff.*', tool: 'Bash' }] })
+  assert.equal(aa.evaluate('Bash', 'git diff HEAD'), 'allow')
+})
+
+await test('AutoApprove: deny rule fires before allow', async () => {
+  const { AutoApprove } = await import('../src/permissions/AutoApprove.js')
+  const aa = new AutoApprove({
+    allow: [{ pattern: 'rm.*' }],
+    deny: [{ pattern: 'rm -rf' }],
+  })
+  assert.equal(aa.evaluate('Bash', 'rm -rf /tmp/test'), 'deny', 'deny should win')
+})
+
+await test('AutoApprove: no match returns null', async () => {
+  const { AutoApprove } = await import('../src/permissions/AutoApprove.js')
+  const aa = new AutoApprove({ allow: [{ pattern: 'npm test' }] })
+  assert.equal(aa.evaluate('Bash', 'npm install something'), null)
+})
+
+// ── 18. BashTool pre-analysis ─────────────────────────────────────────────────
+await test('BashTool: analyzeCommand detects critical (sudo)', async () => {
+  const { analyzeCommand } = await import('../src/tools/BashTool.js')
+  const r = analyzeCommand('sudo rm -rf /tmp')
+  assert.equal(r.level, 'critical', `expected critical, got ${r.level}`)
+  assert(r.reasons.some(s => s.includes('sudo')), 'reason should mention sudo')
+})
+
+await test('BashTool: analyzeCommand marks git log as safe read-only', async () => {
+  const { analyzeCommand } = await import('../src/tools/BashTool.js')
+  const r = analyzeCommand('git log --oneline -n 10')
+  assert(r.isSafeReadOnly, 'git log should be safe read-only')
+})
+
+await test('BashTool: stripSafeWrappers removes timeout prefix', async () => {
+  const { stripSafeWrappers } = await import('../src/tools/BashTool.js')
+  const stripped = stripSafeWrappers('timeout 5 npm test')
+  assert.equal(stripped, 'npm test', `expected 'npm test', got '${stripped}'`)
+})
+
+// ── 19. GitTool schema ────────────────────────────────────────────────────────
+await test('GitTool: schema validates status action', async () => {
+  const { GitTool } = await import('../src/tools/GitTool.js')
+  const r = GitTool.inputSchema.safeParse({ action: 'status' })
+  assert(r.success, 'status action should be valid')
+})
+
+await test('GitTool: status is read-only, commit is not', async () => {
+  const { GitTool } = await import('../src/tools/GitTool.js')
+  assert(GitTool.isReadOnly({ action: 'status' }), 'status should be read-only')
+  assert(!GitTool.isReadOnly({ action: 'commit', message: 'test' }), 'commit should not be read-only')
+})
+
+// ── 20. WebFetchTool schema ───────────────────────────────────────────────────
+await test('WebFetchTool: blocks localhost SSRF', async () => {
+  const { WebFetchTool } = await import('../src/tools/WebFetchTool.js')
+  const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
+  const pm = new PermissionManager(createDefaultPermissionContext(TMP, 'allow-all'))
+  const result = await WebFetchTool.call(
+    { url: 'http://localhost:3000/secret' },
+    { cwd: TMP, permissionManager: pm, signal: new AbortController().signal },
+  )
+  assert(result.isError, 'should block localhost')
+  assert(result.output.includes('SSRF') || result.output.includes('localhost'), `message: ${result.output}`)
+})
+
+await test('WebFetchTool: blocks private IP', async () => {
+  const { WebFetchTool } = await import('../src/tools/WebFetchTool.js')
+  const { PermissionManager, createDefaultPermissionContext } = await import('../src/permissions/PermissionManager.js')
+  const pm = new PermissionManager(createDefaultPermissionContext(TMP, 'allow-all'))
+  const result = await WebFetchTool.call(
+    { url: 'http://192.168.1.1/admin' },
+    { cwd: TMP, permissionManager: pm, signal: new AbortController().signal },
+  )
+  assert(result.isError, 'should block private IP')
 })
 
 // ── cleanup ───────────────────────────────────────────────────────────────────

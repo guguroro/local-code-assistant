@@ -1,6 +1,19 @@
 /**
  * Anthropic provider — uses @anthropic-ai/sdk.
  * Handles Claude models (claude-opus-4-5, claude-sonnet-4-5, …)
+ *
+ * [NEW] Prompt cache optimization:
+ *  Injects cache_control: { type: "ephemeral" } on the system prompt and on
+ *  the last tool-result user message. This tells Anthropic to cache the prompt
+ *  prefix and reuse it across turns, reducing input token cost by ~90% for
+ *  cached tokens.
+ *
+ *  Reference: Claude Code uses cache_control in system prompt arrays and on
+ *  specific message blocks to maximize cache hit rates. The key insight is:
+ *  - System prompt rarely changes → cache it
+ *  - Tool results accumulate → cache up to the last batch
+ *
+ * [NEW] Retry: withRetry wraps every API call for 429/503 resilience.
  */
 
 import Anthropic from '@anthropic-ai/sdk'
@@ -8,6 +21,9 @@ import type { Message } from '../engine/types.js'
 import type { Tools } from '../tools/Tool.js'
 import { toolsToAPIFormat } from '../tools/Tool.js'
 import type { LLMProvider, ProviderResponse, ToolCall, ToolResultItem } from './types.js'
+import { withRetry } from '../utils/retry.js'
+
+const PROMPT_CACHE_ENABLED = process.env['PROMPT_CACHE'] !== 'false'
 
 export class AnthropicProvider implements LLMProvider {
   readonly name = 'Anthropic'
@@ -26,16 +42,37 @@ export class AnthropicProvider implements LLMProvider {
     const apiMessages = buildAnthropicMessages(messages)
     const apiTools = toolsToAPIFormat(tools) as Anthropic.Tool[]
 
-    const response = await this.client.messages.create(
-      {
-        model: getModel(),
-        max_tokens: getMaxTokens(),
-        system: systemPrompt,
-        messages: apiMessages,
-        tools: apiTools,
-      },
-      { signal },
-    )
+    // ── Prompt cache injection ─────────────────────────────────────────────
+    // Ref: Claude Code cache_control injection on system prompt + last user msg
+    const systemParam: Anthropic.TextBlockParam[] | string = PROMPT_CACHE_ENABLED
+      ? [{ type: 'text' as const, text: systemPrompt, cache_control: { type: 'ephemeral' as const } }]
+      : systemPrompt
+
+    // Mark last user message for caching (tool results accumulate and can be cached)
+    if (PROMPT_CACHE_ENABLED && apiMessages.length >= 2) {
+      const lastUserIdx = apiMessages.length - 1
+      const lastMsg = apiMessages[lastUserIdx]!
+      if (lastMsg.role === 'user' && Array.isArray(lastMsg.content)) {
+        const blocks = lastMsg.content as unknown as Array<{ cache_control?: unknown }>
+        const lastBlock = blocks[blocks.length - 1]
+        if (lastBlock) lastBlock.cache_control = { type: 'ephemeral' }
+      }
+    }
+
+    const retryOpts = { label: 'Anthropic', ...(signal !== undefined && { signal }) }
+    const response = await withRetry(
+      () => this.client.messages.create(
+        {
+          model: getModel(),
+          max_tokens: getMaxTokens(),
+          system: systemParam,
+          messages: apiMessages,
+          ...(apiTools.length > 0 && { tools: apiTools }),
+        },
+        { signal },
+      ),
+      retryOpts,
+    ) as Anthropic.Message
 
     let text = ''
     const toolCalls: ToolCall[] = []
@@ -52,7 +89,14 @@ export class AnthropicProvider implements LLMProvider {
       }
     }
 
-    const usage = response.usage as { input_tokens: number; output_tokens: number }
+    // Extended usage includes cache tokens (ref: Claude Code usage tracking)
+    const usage = response.usage as {
+      input_tokens: number
+      output_tokens: number
+      cache_creation_input_tokens?: number
+      cache_read_input_tokens?: number
+    }
+
     const stopMap: Record<string, ProviderResponse['stopReason']> = {
       end_turn: 'end_turn',
       tool_use: 'tool_use',
@@ -65,6 +109,8 @@ export class AnthropicProvider implements LLMProvider {
       toolCalls,
       inputTokens: usage.input_tokens,
       outputTokens: usage.output_tokens,
+      cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+      cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
       stopReason: stopMap[response.stop_reason ?? 'end_turn'] ?? 'end_turn',
     }
   }
