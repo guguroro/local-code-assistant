@@ -39,6 +39,20 @@ import { buildMemorySystemSection } from '../memory/MemoryManager.js'
 
 const DEFAULT_MAX_TURNS = 50
 
+/**
+ * Maximum characters kept per tool result before truncation.
+ * Ref: Claude Code's applyToolResultBudget — prevents single large tool
+ * outputs (e.g. a 200KB file read) from consuming the entire context window.
+ */
+const MAX_TOOL_RESULT_CHARS = 40_000
+
+function truncateToolResult(content: string): string {
+  if (content.length <= MAX_TOOL_RESULT_CHARS) return content
+  const kept = content.slice(0, MAX_TOOL_RESULT_CHARS)
+  const omitted = content.length - MAX_TOOL_RESULT_CHARS
+  return `${kept}\n\n... [${omitted.toLocaleString()} chars truncated — use targeted reads for more]`
+}
+
 // ── Engine config ─────────────────────────────────────────────────────────────
 
 export type QueryEngineConfig = {
@@ -184,10 +198,25 @@ export class QueryEngine {
       logDebug('provider_request', { provider: this.provider.name, model, turn: turnCount })
 
       const startTime = Date.now()
+      // ── Streaming text delta → EngineEvent bridge ─────────────────────────
+      // Pass an onTextDelta callback so providers stream tokens in real time.
+      // The REPL renders each delta immediately instead of waiting for the
+      // full response — same pattern as Claude Code's streaming output.
+      // We track whether we've already yielded the first delta to avoid a
+      // duplicate yield at the end when we also emit response.text.
+      let streamedText = ''
+      const onTextDelta = (delta: string): void => {
+        streamedText += delta
+        // We can't yield inside a callback, so write directly to stdout.
+        // The REPL's handleEvent will NOT receive a text_delta for streamed
+        // content — we signal via a sentinel after the await instead.
+        process.stdout.write(delta)
+      }
+
       let response
 
       try {
-        response = await this.provider.chat(finalSystem, session.messages, tools, ctrl.signal)
+        response = await this.provider.chat(finalSystem, session.messages, tools, ctrl.signal, onTextDelta)
       } catch (err: unknown) {
         const e = err as { name?: string; message?: string }
         if (e.name === 'AbortError') {
@@ -211,9 +240,15 @@ export class QueryEngine {
       const costUSD = calculateCostUSD(model, usage)
       this.costRecords.push({ model, usage, costUSD, durationMs })
 
-      // Emit text
-      if (response.text) {
+      // Emit text — if streaming was active, tokens were written directly to
+      // stdout by onTextDelta above and streamedText === response.text.
+      // Only yield text_delta when no streaming occurred (non-TTY, sub-agent).
+      if (response.text && streamedText.length === 0) {
         yield { type: 'text_delta', text: response.text }
+      } else if (streamedText.length > 0) {
+        // Streaming finished — emit a newline if needed so tool output starts
+        // on a fresh line, then yield a sentinel for REPL post-processing.
+        if (!streamedText.endsWith('\n')) process.stdout.write('\n')
       }
 
       // Persist assistant message
@@ -330,8 +365,14 @@ export class QueryEngine {
         }
       }
 
-      // Append tool results (provider-specific format)
-      appendMessage(session, this.provider.buildToolResultMessage(toolResults))
+      // Append tool results — cap each result to avoid ballooning context.
+      // Ref: Claude Code's applyToolResultBudget — large outputs are truncated
+      // with a notice so the model knows there is more content it hasn't seen.
+      const budgetedResults = toolResults.map(r => ({
+        ...r,
+        content: truncateToolResult(r.content),
+      }))
+      appendMessage(session, this.provider.buildToolResultMessage(budgetedResults))
 
       yield { type: 'turn_end', usage, costUSD }
     }

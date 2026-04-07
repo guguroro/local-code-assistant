@@ -38,6 +38,7 @@ export class AnthropicProvider implements LLMProvider {
     messages: Message[],
     tools: Tools,
     signal?: AbortSignal,
+    onTextDelta?: (delta: string) => void,
   ): Promise<ProviderResponse> {
     const apiMessages = buildAnthropicMessages(messages)
     const apiTools = toolsToAPIFormat(tools) as Anthropic.Tool[]
@@ -59,60 +60,49 @@ export class AnthropicProvider implements LLMProvider {
       }
     }
 
+    const createParams = {
+      model: getModel(),
+      max_tokens: getMaxTokens(),
+      system: systemParam,
+      messages: apiMessages,
+      ...(apiTools.length > 0 && { tools: apiTools }),
+    }
+
+    // ── Streaming path (ref: Claude Code token-by-token streaming) ─────────
+    // When onTextDelta is provided, use the SDK stream helper so text tokens
+    // are emitted incrementally. Tool call inputs arrive as JSON fragments and
+    // are accumulated until the stream closes, then parsed once at the end.
+    if (onTextDelta) {
+      const stream = await withRetry(
+        () => this.client.messages.stream(createParams as Parameters<typeof this.client.messages.stream>[0]),
+        { label: 'Anthropic', ...(signal !== undefined && { signal }) },
+      )
+
+      // Abort the stream if the caller signals cancellation
+      if (signal) {
+        const onAbort = () => stream.abort()
+        signal.addEventListener('abort', onAbort, { once: true })
+        stream.on('finalMessage', () => signal.removeEventListener('abort', onAbort))
+      }
+
+      for await (const event of stream) {
+        if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
+          onTextDelta(event.delta.text)
+        }
+      }
+
+      const response = await stream.finalMessage()
+      return extractAnthropicResponse(response)
+    }
+
+    // ── Non-streaming path (fallback when no onTextDelta) ──────────────────
     const retryOpts = { label: 'Anthropic', ...(signal !== undefined && { signal }) }
     const response = await withRetry(
-      () => this.client.messages.create(
-        {
-          model: getModel(),
-          max_tokens: getMaxTokens(),
-          system: systemParam,
-          messages: apiMessages,
-          ...(apiTools.length > 0 && { tools: apiTools }),
-        },
-        { signal },
-      ),
+      () => this.client.messages.create(createParams, { signal }),
       retryOpts,
     ) as Anthropic.Message
 
-    let text = ''
-    const toolCalls: ToolCall[] = []
-
-    for (const block of response.content) {
-      if (block.type === 'text') {
-        text += block.text
-      } else if (block.type === 'tool_use') {
-        toolCalls.push({
-          id: block.id,
-          name: block.name,
-          input: block.input as Record<string, unknown>,
-        })
-      }
-    }
-
-    // Extended usage includes cache tokens (ref: Claude Code usage tracking)
-    const usage = response.usage as {
-      input_tokens: number
-      output_tokens: number
-      cache_creation_input_tokens?: number
-      cache_read_input_tokens?: number
-    }
-
-    const stopMap: Record<string, ProviderResponse['stopReason']> = {
-      end_turn: 'end_turn',
-      tool_use: 'tool_use',
-      max_tokens: 'max_tokens',
-      stop_sequence: 'stop',
-    }
-
-    return {
-      text,
-      toolCalls,
-      inputTokens: usage.input_tokens,
-      outputTokens: usage.output_tokens,
-      cacheReadTokens: usage.cache_read_input_tokens ?? 0,
-      cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
-      stopReason: stopMap[response.stop_reason ?? 'end_turn'] ?? 'end_turn',
-    }
+    return extractAnthropicResponse(response)
   }
 
   buildToolResultMessage(results: ToolResultItem[]): Message {
@@ -169,4 +159,47 @@ function getModel(): string {
 
 function getMaxTokens(): number {
   return parseInt(process.env['ASSISTANT_MAX_TOKENS'] ?? '8192', 10)
+}
+
+/** Extract normalized ProviderResponse from a completed Anthropic Message */
+function extractAnthropicResponse(response: Anthropic.Message): ProviderResponse {
+  let text = ''
+  const toolCalls: ToolCall[] = []
+
+  for (const block of response.content) {
+    if (block.type === 'text') {
+      text += block.text
+    } else if (block.type === 'tool_use') {
+      toolCalls.push({
+        id: block.id,
+        name: block.name,
+        input: block.input as Record<string, unknown>,
+      })
+    }
+  }
+
+  // Extended usage includes cache tokens (ref: Claude Code usage tracking)
+  const usage = response.usage as {
+    input_tokens: number
+    output_tokens: number
+    cache_creation_input_tokens?: number
+    cache_read_input_tokens?: number
+  }
+
+  const stopMap: Record<string, ProviderResponse['stopReason']> = {
+    end_turn: 'end_turn',
+    tool_use: 'tool_use',
+    max_tokens: 'max_tokens',
+    stop_sequence: 'stop',
+  }
+
+  return {
+    text,
+    toolCalls,
+    inputTokens: usage.input_tokens,
+    outputTokens: usage.output_tokens,
+    cacheReadTokens: usage.cache_read_input_tokens ?? 0,
+    cacheWriteTokens: usage.cache_creation_input_tokens ?? 0,
+    stopReason: stopMap[response.stop_reason ?? 'end_turn'] ?? 'end_turn',
+  }
 }

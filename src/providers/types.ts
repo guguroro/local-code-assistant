@@ -47,12 +47,22 @@ export interface LLMProvider {
   /** Provider name for display */
   readonly name: string
 
-  /** Send a request and get a normalized response */
+  /**
+   * Send a request and get a normalized response.
+   *
+   * When `onTextDelta` is provided, the provider SHOULD stream text tokens
+   * incrementally by calling it as they arrive, then return the full response
+   * as usual. This enables real-time terminal output without changing callers.
+   *
+   * Ref: Claude Code's streaming API usage — text deltas emitted per token,
+   * tool_call arguments accumulated until stream end.
+   */
   chat(
     systemPrompt: string,
     messages: Message[],
     tools: Tools,
     signal?: AbortSignal,
+    onTextDelta?: (delta: string) => void,
   ): Promise<ProviderResponse>
 
   /** Build the tool-result turn to append after tool calls */

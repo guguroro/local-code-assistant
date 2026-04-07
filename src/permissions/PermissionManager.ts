@@ -80,10 +80,20 @@ export class PermissionManager {
   private sessionAllowCache = new Set<string>()
   /** Optional AutoApprove config-file rules */
   private autoApprove: AutoApprove | null = null
+  /**
+   * Shared readline from the REPL — reuse instead of creating a second one.
+   * Two concurrent readline interfaces on the same stdin cause double-echo.
+   */
+  private sharedRl: readline.Interface | null = null
 
   constructor(context: PermissionContext, autoApprove?: AutoApprove) {
     this.context = context
     this.autoApprove = autoApprove ?? null
+  }
+
+  /** Called by Repl.ts once after the main rl is created. */
+  setReadline(rl: readline.Interface): void {
+    this.sharedRl = rl
   }
 
   getContext(): PermissionContext {
@@ -189,8 +199,6 @@ export class PermissionManager {
     riskLevel: 'low' | 'medium' | 'high' | 'critical' | undefined,
     cacheKey: string,
   ): Promise<boolean> {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-
     // Risk-level colour coding (ref: bashPermissions.ts color-coded prompts)
     const riskColour = riskLevel === 'critical' ? chalk.red
       : riskLevel === 'high' ? chalk.yellow
@@ -205,9 +213,33 @@ export class PermissionManager {
     const detail = description ? `\n     ${chalk.gray(description.slice(0, 200))}` : ''
     const prompt = `${label}${detail}\n  Allow? [y/N/a(lways)] `
 
+    // Reuse the REPL's readline to avoid a second interface on the same stdin
+    // (two concurrent readline instances cause every keystroke to be echoed twice)
+    const rl = this.sharedRl
+
+    if (rl) {
+      return new Promise<boolean>(resolve => {
+        rl.question(prompt, answer => {
+          // DO NOT close sharedRl — it belongs to the REPL main loop
+          const a = answer.trim().toLowerCase()
+          if (a === 'a' || a === 'always') {
+            this.sessionAllowCache.add(cacheKey)
+            resolve(true)
+          } else if (a === 'y' || a === 'yes') {
+            resolve(true)
+          } else {
+            resolve(false)
+          }
+        })
+      })
+    }
+
+    // Fallback: no shared rl available (e.g. sub-agent headless context)
+    // Create a temporary one — acceptable here since the REPL rl won't be active
+    const tmpRl = readline.createInterface({ input: process.stdin, output: process.stdout })
     return new Promise<boolean>(resolve => {
-      rl.question(prompt, answer => {
-        rl.close()
+      tmpRl.question(prompt, answer => {
+        tmpRl.close()
         const a = answer.trim().toLowerCase()
         if (a === 'a' || a === 'always') {
           this.sessionAllowCache.add(cacheKey)

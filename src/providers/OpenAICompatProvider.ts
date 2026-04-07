@@ -46,21 +46,92 @@ export class OpenAICompatProvider implements LLMProvider {
     messages: Message[],
     tools: Tools,
     signal?: AbortSignal,
+    onTextDelta?: (delta: string) => void,
   ): Promise<ProviderResponse> {
     const apiTools = toOpenAITools(toolsToAPIFormat(tools))
     const apiMessages = buildOpenAIMessages(systemPrompt, messages)
 
-    const createParams: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming = {
+    const baseParams = {
       model: this.model,
       max_tokens: this.maxTokens,
       messages: apiMessages,
-    }
-    if (apiTools.length > 0) {
-      createParams.tools = apiTools
-      createParams.tool_choice = 'auto'
+      ...(apiTools.length > 0 && { tools: apiTools, tool_choice: 'auto' as const }),
     }
 
     const retryOpts = { label: this.name, ...(signal !== undefined && { signal }) }
+
+    // ── Streaming path ─────────────────────────────────────────────────────
+    // OpenAI tool_call arguments arrive as JSON string fragments across chunks.
+    // We accumulate them in a map keyed by index, then parse once at the end.
+    // Ref: Claude Code's streaming tool call accumulation pattern.
+    if (onTextDelta) {
+      const stream = await withRetry(
+        () => this.client.chat.completions.create(
+          { ...baseParams, stream: true },
+          { signal },
+        ),
+        retryOpts,
+      )
+
+      let fullText = ''
+      let finishReason = 'stop'
+
+      // Accumulate tool call fragments: index → { id, name, arguments }
+      const toolCallAccum = new Map<number, { id: string; name: string; arguments: string }>()
+
+      for await (const chunk of stream) {
+        if (signal?.aborted) break
+
+        const delta = chunk.choices[0]?.delta
+        if (!delta) continue
+
+        // Stream text tokens immediately
+        if (delta.content) {
+          fullText += delta.content
+          onTextDelta(delta.content)
+        }
+
+        // Accumulate tool call argument fragments
+        if (delta.tool_calls) {
+          for (const tc of delta.tool_calls) {
+            const idx = tc.index ?? 0
+            if (!toolCallAccum.has(idx)) {
+              toolCallAccum.set(idx, {
+                id: (tc as {id?: string}).id ?? '',
+                name: (tc.function as {name?: string})?.name ?? '',
+                arguments: '',
+              })
+            }
+            const entry = toolCallAccum.get(idx)!
+            entry.arguments += (tc.function as {arguments?: string})?.arguments ?? ''
+          }
+        }
+
+        const fr = chunk.choices[0]?.finish_reason
+        if (fr) finishReason = fr
+      }
+
+      const toolCalls: ToolCall[] = Array.from(toolCallAccum.values()).map(tc => ({
+        id: tc.id,
+        name: tc.name,
+        input: safeParseJSON(tc.arguments),
+      }))
+
+      const finishMap: Record<string, ProviderResponse['stopReason']> = {
+        stop: 'end_turn', tool_calls: 'tool_use', length: 'max_tokens',
+      }
+
+      return {
+        text: fullText,
+        toolCalls,
+        inputTokens: 0, // streaming usage not available in all OpenAI-compat APIs
+        outputTokens: 0,
+        stopReason: finishMap[finishReason] ?? 'end_turn',
+      }
+    }
+
+    // ── Non-streaming path ─────────────────────────────────────────────────
+    const createParams: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming = baseParams
     const response = await withRetry(
       () => this.client.chat.completions.create(createParams, { signal }),
       retryOpts,
@@ -73,18 +144,12 @@ export class OpenAICompatProvider implements LLMProvider {
     const text = msg.content ?? ''
     const toolCalls: ToolCall[] = (msg.tool_calls ?? []).map(tc => {
       const fn = (tc as unknown as { id: string; function: { name: string; arguments: string } })
-      return {
-        id: fn.id,
-        name: fn.function.name,
-        input: safeParseJSON(fn.function.arguments),
-      }
+      return { id: fn.id, name: fn.function.name, input: safeParseJSON(fn.function.arguments) }
     })
 
     const usage = response.usage
     const finishMap: Record<string, ProviderResponse['stopReason']> = {
-      stop: 'end_turn',
-      tool_calls: 'tool_use',
-      length: 'max_tokens',
+      stop: 'end_turn', tool_calls: 'tool_use', length: 'max_tokens',
     }
 
     return {

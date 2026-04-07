@@ -1,0 +1,104 @@
+{
+  "name": "local-code-assistant",
+  "displayName": "Local Code Assistant",
+  "description": "AI-powered code assistant (DeepSeek / OpenAI / Anthropic) with tools: StrReplace, Git, WebFetch, SpawnAgent, memory, undo",
+  "version": "1.0.0",
+  "publisher": "local",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["AI", "Other"],
+  "icon": "icon.png",
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "codeAssistant.open",
+        "title": "Open Code Assistant",
+        "category": "Code Assistant",
+        "icon": "$(robot)"
+      },
+      {
+        "command": "codeAssistant.askAboutFile",
+        "title": "Ask About Current File",
+        "category": "Code Assistant",
+        "icon": "$(file-code)"
+      },
+      {
+        "command": "codeAssistant.askAboutSelection",
+        "title": "Ask About Selection",
+        "category": "Code Assistant",
+        "icon": "$(selection)"
+      },
+      {
+        "command": "codeAssistant.sendToAssistant",
+        "title": "Send Custom Prompt to Assistant",
+        "category": "Code Assistant"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "codeAssistant.open",
+        "key": "ctrl+shift+a",
+        "mac": "cmd+shift+a"
+      },
+      {
+        "command": "codeAssistant.askAboutFile",
+        "key": "ctrl+shift+f",
+        "mac": "cmd+shift+f",
+        "when": "editorIsOpen"
+      },
+      {
+        "command": "codeAssistant.askAboutSelection",
+        "key": "ctrl+shift+s",
+        "mac": "cmd+shift+s",
+        "when": "editorHasSelection"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "codeAssistant.askAboutSelection",
+          "when": "editorHasSelection",
+          "group": "codeAssistant@1"
+        },
+        {
+          "command": "codeAssistant.askAboutFile",
+          "group": "codeAssistant@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "codeAssistant.askAboutFile",
+          "when": "editorIsOpen",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Code Assistant",
+      "properties": {
+        "codeAssistant.projectPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the local-code-assistant project directory. Leave empty to auto-detect."
+        },
+        "codeAssistant.model": {
+          "type": "string",
+          "default": "",
+          "description": "Override the LLM model (e.g. deepseek-chat, gpt-4o). Leave empty to use .env setting."
+        },
+        "codeAssistant.permissionMode": {
+          "type": "string",
+          "enum": ["ask", "allow-all", "deny-dangerous"],
+          "default": "ask",
+          "description": "Permission mode for tool calls."
+        },
+        "codeAssistant.autoOpenOnStartup": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically open the assistant when VS Code starts."
+        }
+      }
+    }
+  }
+}

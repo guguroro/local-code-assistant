@@ -89,7 +89,15 @@ if (!hasApiKey) {
 }
 
 // ── Resolve working directory ─────────────────────────────────────────────────
-const cwdArg = args.find(a => !a.startsWith('-') && args.indexOf(a) > args.lastIndexOf('--resume'))
+// Collect values consumed by named flags so they are not mistaken for the cwd
+const FLAGS_WITH_VALUES = ['--mode', '--model', '--resume']
+const consumedByFlags = new Set(
+  FLAGS_WITH_VALUES.flatMap(f => {
+    const idx = args.indexOf(f)
+    return idx !== -1 && args[idx + 1] ? [args[idx + 1]!] : []
+  }),
+)
+const cwdArg = args.find(a => !a.startsWith('-') && !consumedByFlags.has(a))
 const cwd = cwdArg ? resolve(cwdArg) : process.cwd()
 
 if (!existsSync(cwd)) {

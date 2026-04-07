@@ -193,6 +193,11 @@ export async function launchRepl(options: ReplOptions): Promise<void> {
 
   loadHistory(rl)
 
+  // Share the readline with PermissionManager so it reuses it for prompts.
+  // Without this, a second readline.createInterface() on the same stdin
+  // causes every keystroke to be echoed twice (y → yy).
+  permManager.setReadline(rl)
+
   let ctrlCCount = 0
   let inFlight = false
 
